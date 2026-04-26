@@ -57,6 +57,9 @@ class BeatPriceTracker:
         # beat_price per window_ts
         # key = window_start_ts, value = price
         self._beat_prices: dict = {}
+        # metadata beat per window (untuk kualitas data)
+        # key = window_start_ts, value = {"source": str, "price_ts": float, "diff": float}
+        self._beat_meta: dict = {}
 
         # Buffer snapshot: list of (price_ts_sec, price) sebelum diproses
         self._snapshot_buffer: List[Tuple[float, float]] = []
@@ -100,6 +103,13 @@ class BeatPriceTracker:
 
             # Coba hitung dari snapshot buffer
             if self._snapshot_buffer:
+                # Hanya gunakan snapshot jika window berada di rentang data realtime
+                # (hindari "cache lama" yang jauh dari window aktif)
+                first_ts = self._snapshot_buffer[0][0]
+                last_ts = self._snapshot_buffer[-1][0]
+                if not (first_ts - 120 <= window_ts <= last_ts + 120):
+                    return None
+
                 price = self._find_closest_price(self._snapshot_buffer, float(window_ts))
                 if price:
                     self._beat_prices[window_ts] = price
@@ -307,15 +317,42 @@ class BeatPriceTracker:
             cutoff = price_ts - 600
             self._snapshot_buffer = [(t, p) for t, p in self._snapshot_buffer if t >= cutoff]
 
-            # Set beat_price untuk window ini jika belum ada
-            if price_window_ts not in self._beat_prices:
+            # Pilih beat paling dekat ke awal window.
+            # Chainlink harus lebih diprioritaskan dari Binance.
+            existing_meta = self._beat_meta.get(price_window_ts)
+            diff = abs(price_ts - price_window_ts)
+
+            should_update = False
+            if existing_meta is None:
+                should_update = True
+            else:
+                old_source = existing_meta.get("source")
+                old_diff = float(existing_meta.get("diff", 1e12))
+
+                # Jika sebelumnya Binance lalu sekarang Chainlink, override langsung
+                if old_source != "chainlink" and source == "chainlink":
+                    should_update = True
+                # Source sama: ambil yang timestamp-nya lebih dekat ke window start
+                elif old_source == source and diff < old_diff:
+                    should_update = True
+
+            if should_update:
                 self._beat_prices[price_window_ts] = price
+                self._beat_meta[price_window_ts] = {
+                    "source": source,
+                    "price_ts": price_ts,
+                    "diff": diff,
+                }
                 logger.info(
-                    f"[BeatTracker] ★ NEW WINDOW {price_window_ts} | "
-                    f"beat=${price:,.4f} | source={source}"
+                    f"[BeatTracker] ★ WINDOW {price_window_ts} beat=${price:,.4f} "
+                    f"| src={source} | diff={diff:.3f}s"
                 )
             elif old != price:
                 logger.debug(f"[BeatTracker] live {source}: ${price:,.4f}")
+
+    def get_beat_meta(self, window_ts: int) -> Optional[dict]:
+        with self._lock:
+            return self._beat_meta.get(window_ts)
 
     def _on_error(self, ws, error):
         logger.warning(f"[BeatTracker] WS error: {error}")
