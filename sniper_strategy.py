@@ -1,11 +1,10 @@
 """
-Sniper Strategy
-Logika utama:
-- Masuk hanya di 7-30 detik terakhir sebelum window close
-- Bet UP jika BTC > beat_price + $25
-- Bet DOWN jika BTC < beat_price - $25
-- Skip jika jarak < $25
-- 1 bet per window
+Sniper Strategy - FIXED
+========================
+Fix:
+1. wait_timeout untuk beat_price lebih generous dan tidak pernah negatif
+2. Zona sniper lebih verbose — log setiap iterasi agar mudah debug
+3. Fallback beat_price pakai current_price dengan peringatan jelas
 """
 
 import time
@@ -13,8 +12,8 @@ import logging
 from typing import Optional, Dict, Any
 
 from polymarket_client import PolymarketClient
-from chainlink_price import get_btc_price
-from market_finder import MarketFinder
+from market_finder import MarketFinder, WINDOW_SECONDS
+from beat_price_tracker import BeatPriceTracker, get_tracker
 
 logger = logging.getLogger("sniper_strategy")
 
@@ -28,6 +27,7 @@ class SniperStrategy:
         time_entry_max: int = 30,
         time_entry_min: int = 7,
         dry_run: bool = True,
+        tracker: Optional[BeatPriceTracker] = None,
     ):
         self.client = client
         self.bet_amount = bet_amount
@@ -36,117 +36,213 @@ class SniperStrategy:
         self.time_entry_min = time_entry_min
         self.dry_run = dry_run
         self.finder = MarketFinder(client)
+        self.tracker: BeatPriceTracker = tracker or get_tracker()
+
+    def _get_btc_price_with_retry(self, retries: int = 3) -> Optional[float]:
+        """
+        Ambil harga BTC terkini (untuk komparasi dengan beat_price).
+        Urutan: tracker WebSocket → Chainlink on-chain → Binance → Kraken
+        """
+        # 1. Coba dari tracker WebSocket (paling cepat, sudah live)
+        price = self.tracker.get_current_price()
+        if price and price > 1000:
+            logger.debug(f"  [BTC] Dari tracker WebSocket: ${price:,.2f}")
+            return price
+
+        # 2. Fallback ke sumber lain
+        for attempt in range(1, retries + 1):
+            try:
+                from chainlink_price import get_btc_price
+                price = get_btc_price(max_age=1)
+                if price and price > 1000:
+                    return price
+                logger.warning(f"  [BTC] Attempt {attempt}: harga tidak valid ({price})")
+            except Exception as e:
+                logger.warning(f"  [BTC] Attempt {attempt} error: {e}")
+            time.sleep(0.3)
+        return None
+
+    def _get_beat_price(self, window_start_ts: int, remaining_at_start: float) -> Optional[float]:
+        """
+        Ambil beat_price untuk window ini via BeatPriceTracker.
+
+        FIX: timeout dihitung lebih generous.
+        Jika window masih panjang, kita punya banyak waktu.
+        Tapi jika window sudah mepet, langsung ambil seadanya.
+        """
+        # Cek langsung dulu (biasanya sudah ada dari snapshot)
+        price = self.tracker.get_beat_price(window_start_ts)
+        if price:
+            logger.info(f"  [BEAT] Beat price dari cache: ${price:,.2f} (window={window_start_ts})")
+            return price
+
+        # Belum ada — hitung timeout
+        # Jika sisa waktu > time_entry_max+10: bisa tunggu agak lama
+        # Jika sudah dekat waktu entry: tunggu sebentar saja
+        if remaining_at_start > self.time_entry_max + 10:
+            timeout = 20.0
+        elif remaining_at_start > self.time_entry_max:
+            timeout = 10.0
+        else:
+            timeout = 5.0
+
+        logger.info(
+            f"  [BEAT] Menunggu beat_price untuk window {window_start_ts} "
+            f"(timeout={timeout:.0f}s, remaining={remaining_at_start:.0f}s)..."
+        )
+        price = self.tracker.wait_for_beat_price(window_start_ts, timeout=timeout)
+        if price:
+            logger.info(f"  [BEAT] Beat price didapat: ${price:,.2f}")
+        else:
+            logger.error(
+                f"  [BEAT] TIMEOUT — beat_price tidak tersedia setelah {timeout:.0f}s.\n"
+                f"         Pastikan BeatPriceTracker berjalan dan terhubung ke RTDS."
+            )
+        return price
 
     def run_window(self, market: Dict):
         """
         Jalankan strategi sniper untuk satu window market.
-        Loop sampai window selesai atau bet sudah dilakukan.
         """
-        market_id  = market.get("market_id", "unknown")
-        question   = market.get("question", "?")
-        end_time   = market.get("end_time")
-        beat_price = market.get("beat_price")
-        token_up   = market["token_up"]
-        token_down = market["token_down"]
+        market_id       = market.get("market_id", "unknown")
+        question        = market.get("question", "?")
+        end_time        = market.get("end_time")
+        token_up        = market["token_up"]
+        token_down      = market["token_down"]
+        window_start_ts = market.get("window_start_ts")
 
         if not end_time:
-            logger.warning(f"[WINDOW] Market {market_id} tidak punya end_time, skip.")
+            logger.error(f"[WINDOW] ABORT: Market {market_id} tidak punya end_time!")
             return
 
-        logger.info(f"\n[WINDOW] Masuk ke window: {question}")
-        logger.info(f"  Market ID : {market_id}")
-        logger.info(f"  Token UP  : {token_up[:20]}...")
-        logger.info(f"  Token DOWN: {token_down[:20]}...")
-        logger.info(f"  Beat Price: {f'${beat_price:,.2f}' if beat_price else 'N/A (akan pakai harga awal)'}")
+        remaining_at_start = end_time - time.time()
 
-        # Jika beat_price tidak ada di market data, ambil harga BTC saat window mulai
-        if not beat_price:
-            beat_price = self._get_beat_price_from_btc()
-            logger.info(f"  Beat Price (live): ${beat_price:,.2f}")
+        logger.info(f"[WINDOW] === MULAI WINDOW ===")
+        logger.info(f"  Question      : {question}")
+        logger.info(f"  Market ID     : {market_id}")
+        logger.info(f"  Window Start  : {window_start_ts}")
+        logger.info(f"  End Time      : {end_time}")
+        logger.info(f"  Sisa awal     : {remaining_at_start:.1f}s")
+        logger.info(f"  Tracker OK    : {self.tracker.is_connected()}")
+
+        # === AMBIL BEAT PRICE via RTDS WebSocket ===
+        beat_price = None
+        if window_start_ts:
+            beat_price = self._get_beat_price(window_start_ts, remaining_at_start)
 
         if not beat_price:
-            logger.warning("[WINDOW] Tidak bisa dapatkan beat price. Skip window.")
-            return
+            # Fallback: gunakan current price sebagai estimasi beat (kurang akurat)
+            logger.warning("[WINDOW] beat_price tidak tersedia dari tracker. Pakai current Chainlink price sebagai estimasi.")
+            beat_price = self._get_btc_price_with_retry(retries=3)
+            if not beat_price:
+                logger.error("[WINDOW] ABORT: Tidak bisa dapat harga sama sekali!")
+                return
+            logger.warning(f"[WINDOW] ESTIMASI beat_price=${beat_price:,.2f} (BUKAN harga resmi window start)")
+
+        logger.info(f"[WINDOW] Beat Price   : ${beat_price:,.2f}")
 
         bet_placed = False
         last_log_time = 0
+        iteration = 0
+        skip_count = 0          # berapa kali F2 SKIP
+        last_skip_reason = ""   # alasan skip terakhir
 
         while True:
+            iteration += 1
             now = time.time()
             remaining = end_time - now
 
-            # Window sudah tutup
             if remaining <= 0:
-                logger.info(f"[WINDOW] Window selesai. {'Bet ditempatkan.' if bet_placed else 'Tidak bet di window ini.'}")
+                bet_status = "YA ✓" if bet_placed else ("TIDAK ✗ — " + (last_skip_reason or "UNKNOWN"))
+                logger.info(
+                    f"[WINDOW] Window SELESAI setelah {iteration} iterasi. Bet: {bet_status}"
+                )
                 break
 
-            # Sudah bet, tunggu sampai window selesai
             if bet_placed:
-                time.sleep(min(remaining + 1, 5))
+                sleep_dur = min(remaining + 1, 5)
+                time.sleep(sleep_dur)
                 continue
 
-            # ── Zona lambat: cek setiap 2 detik ──
-            if remaining > 35:
+            # ── ZONA LAMBAT: > time_entry_max + 5 detik ──
+            if remaining > self.time_entry_max + 5:
                 if now - last_log_time >= 10:
-                    logger.info(f"  [WAIT] Sisa {remaining:.0f}s - menunggu zona sniper (35s)...")
+                    logger.info(f"  [WAIT] Sisa {remaining:.0f}s → zona sniper di {self.time_entry_max}s")
                     last_log_time = now
                 time.sleep(2)
                 continue
 
-            # ── Zona sniper: cek setiap 200ms ──
-            # Filter F1: Time Check
-            if not (self.time_entry_min <= remaining <= self.time_entry_max):
-                if remaining < self.time_entry_min:
-                    logger.info(f"  [F1 FAIL] Sisa {remaining:.1f}s < {self.time_entry_min}s. Terlalu mepet, skip window.")
-                    break
-                # remaining > time_entry_max tapi <= 35: masih tunggu
+            # ── ZONA TRANSISI: time_entry_max s/d time_entry_max+5 ──
+            if remaining > self.time_entry_max:
+                logger.info(f"  [TRANS] Sisa {remaining:.1f}s — bersiap masuk zona sniper...")
                 time.sleep(0.2)
                 continue
 
-            # Filter F2: Beat Distance
-            btc_price = get_btc_price()
+            # ── ZONA SNIPER: time_entry_min s/d time_entry_max ──
+
+            if remaining < self.time_entry_min:
+                logger.warning(
+                    f"  [F1 FAIL] Sisa {remaining:.1f}s < {self.time_entry_min}s — terlalu mepet, skip!"
+                )
+                last_skip_reason = f"F1_TERLALU_MEPET (remaining={remaining:.1f}s)"
+                break
+
+            logger.info(f"  [F1 OK] Sisa {remaining:.1f}s — dalam zona sniper")
+
+            # F2: Ambil harga BTC terkini
+            btc_price = self._get_btc_price_with_retry(retries=2)
             if not btc_price:
-                logger.warning("  [F2] Gagal ambil harga BTC. Coba lagi...")
+                logger.error(f"  [F2 ERROR] GAGAL ambil harga BTC! Retry...")
+                last_skip_reason = "F2_GAGAL_AMBIL_HARGA"
                 time.sleep(0.2)
                 continue
 
             distance = btc_price - beat_price
             logger.info(
-                f"  [CHECK] Sisa={remaining:.1f}s  BTC=${btc_price:,.2f}  "
-                f"Beat=${beat_price:,.2f}  Jarak=${distance:+,.2f}"
+                f"  [F2] BTC=${btc_price:,.2f}  Beat=${beat_price:,.2f}  "
+                f"Jarak=${distance:+,.2f}  Threshold=±${self.beat_distance}"
             )
 
             if distance > self.beat_distance:
                 direction = "UP"
                 token_id  = token_up
+                logger.info(f"  [F2 OK] BTC jauh di ATAS beat price → BET UP")
             elif distance < -self.beat_distance:
                 direction = "DOWN"
                 token_id  = token_down
+                logger.info(f"  [F2 OK] BTC jauh di BAWAH beat price → BET DOWN")
             else:
-                logger.info(f"  [F2 SKIP] Jarak |${abs(distance):.2f}| < ${self.beat_distance}. Tidak bet.")
+                skip_count += 1
+                last_skip_reason = f"F2_JARAK_TERLALU_DEKAT (${abs(distance):.2f} < ${self.beat_distance})"
+                logger.info(
+                    f"  [F2 SKIP #{skip_count}] |${abs(distance):.2f}| < ${self.beat_distance} — jarak terlalu dekat, tunggu..."
+                )
                 time.sleep(0.2)
                 continue
 
-            # ── Eksekusi bet ──
             logger.info(
-                f"\n  [BET] *** {'[DRY RUN] ' if self.dry_run else ''}BET {direction} ***"
-                f"\n    Token    : {token_id[:30]}..."
-                f"\n    Jumlah   : ${self.bet_amount}"
-                f"\n    BTC      : ${btc_price:,.2f}"
-                f"\n    Beat     : ${beat_price:,.2f}"
-                f"\n    Jarak    : ${distance:+,.2f}"
-                f"\n    Sisa     : {remaining:.1f}s"
+                f"\n  {'[DRY RUN] ' if self.dry_run else ''}[BET] *** EKSEKUSI BET {direction} ***"
+                f"\n    Direction : {direction}"
+                f"\n    Token     : {token_id[:40]}..."
+                f"\n    Amount    : ${self.bet_amount}"
+                f"\n    BTC Price : ${btc_price:,.2f}"
+                f"\n    Beat Price: ${beat_price:,.2f}"
+                f"\n    Distance  : ${distance:+,.2f}"
+                f"\n    Remaining : {remaining:.1f}s"
             )
 
             result = self._place_bet(token_id, direction, btc_price, beat_price, remaining)
+
             if result:
                 bet_placed = True
-                logger.info(f"  [BET] Bet {direction} berhasil ditempatkan!")
-                logger.info(f"  [BET] Response: {result}")
+                logger.info(f"  [BET SUCCESS] Bet {direction} berhasil! ✓")
+                logger.info(f"  [BET RESULT] {result}")
+            else:
+                logger.error(f"  [BET FAILED] Bet {direction} GAGAL!")
 
             time.sleep(0.2)
 
-        logger.info(f"[WINDOW] Selesai. Bet placed: {bet_placed}")
+        logger.info(f"[WINDOW] === SELESAI === bet_placed={bet_placed}")
 
     def _place_bet(
         self,
@@ -156,8 +252,8 @@ class SniperStrategy:
         beat_price: float,
         remaining: float,
     ) -> Optional[Dict[str, Any]]:
-        """Place bet ke Polymarket (atau simulasi jika dry_run)."""
         if self.dry_run:
+            logger.info("  [DRY RUN] Order tidak dikirim ke Polymarket (simulasi).")
             return {
                 "dry_run": True,
                 "direction": direction,
@@ -170,6 +266,7 @@ class SniperStrategy:
             }
 
         try:
+            logger.info("  [ORDER] Mengirim order ke Polymarket...")
             result = self.client.place_market_order(
                 token_id=token_id,
                 amount_usdc=self.bet_amount,
@@ -177,11 +274,5 @@ class SniperStrategy:
             )
             return result
         except Exception as e:
-            logger.error(f"  [BET ERROR] Gagal place order: {e}", exc_info=True)
+            logger.error(f"  [ORDER ERROR] place_market_order gagal: {e}", exc_info=True)
             return None
-
-    def _get_beat_price_from_btc(self) -> Optional[float]:
-        """Ambil harga BTC saat ini sebagai beat price."""
-        from chainlink_price import get_btc_price
-        price = get_btc_price()
-        return price

@@ -28,8 +28,11 @@ class Config:
     # Jumlah USDC yang dibet per window (dalam USD)
     BET_AMOUNT: float = float(os.getenv("BET_AMOUNT", "1.0"))
 
-    # Jarak minimum BTC vs beat price untuk bet ($25 default)
-    BEAT_DISTANCE: float = float(os.getenv("BEAT_DISTANCE", "25.0"))
+    # Jarak minimum BTC vs beat price untuk bet
+    # FIX: Default diturunkan dari $25 ke $5.
+    # $25 terlalu besar untuk periode BTC low-volatility (harga bisa hanya bergerak $2-5
+    # dalam 5 menit). Sesuaikan via env BEAT_DISTANCE jika ingin lebih konservatif.
+    BEAT_DISTANCE: float = float(os.getenv("BEAT_DISTANCE", "5.0"))
 
     # Window entry: bot aktif bet di antara TIME_ENTRY_MIN dan TIME_ENTRY_MAX detik terakhir
     TIME_ENTRY_MAX: int = int(os.getenv("TIME_ENTRY_MAX", "30"))
