@@ -73,8 +73,17 @@ class SniperStrategy:
         # Cek langsung dulu (biasanya sudah ada dari snapshot)
         price = self.tracker.get_beat_price(window_start_ts)
         if price:
-            logger.info(f"  [BEAT] Beat price dari cache: ${price:,.2f} (window={window_start_ts})")
-            return price
+            meta = self.tracker.get_beat_meta(window_start_ts) or {}
+            source = meta.get("source", "unknown")
+            diff = meta.get("diff")
+            if source == "chainlink":
+                extra = f", diff={diff:.3f}s" if isinstance(diff, (float, int)) else ""
+                logger.info(f"  [BEAT] Beat price realtime Chainlink: ${price:,.2f} (window={window_start_ts}{extra})")
+                return price
+            logger.warning(
+                f"  [BEAT] Beat tersedia tapi source={source} (bukan chainlink). "
+                f"Lanjut menunggu data chainlink realtime..."
+            )
 
         # Belum ada — hitung timeout
         # Jika sisa waktu > time_entry_max+10: bisa tunggu agak lama
@@ -92,7 +101,17 @@ class SniperStrategy:
         )
         price = self.tracker.wait_for_beat_price(window_start_ts, timeout=timeout)
         if price:
-            logger.info(f"  [BEAT] Beat price didapat: ${price:,.2f}")
+            meta = self.tracker.get_beat_meta(window_start_ts) or {}
+            source = meta.get("source", "unknown")
+            diff = meta.get("diff")
+            if source == "chainlink":
+                extra = f", diff={diff:.3f}s" if isinstance(diff, (float, int)) else ""
+                logger.info(f"  [BEAT] Beat price didapat realtime Chainlink: ${price:,.2f}{extra}")
+                return price
+            logger.error(
+                f"  [BEAT] Data beat didapat tapi source={source} (bukan chainlink), dianggap tidak valid."
+            )
+            return None
         else:
             logger.error(
                 f"  [BEAT] TIMEOUT — beat_price tidak tersedia setelah {timeout:.0f}s.\n"
@@ -131,13 +150,11 @@ class SniperStrategy:
             beat_price = self._get_beat_price(window_start_ts, remaining_at_start)
 
         if not beat_price:
-            # Fallback: gunakan current price sebagai estimasi beat (kurang akurat)
-            logger.warning("[WINDOW] beat_price tidak tersedia dari tracker. Pakai current Chainlink price sebagai estimasi.")
-            beat_price = self._get_btc_price_with_retry(retries=3)
-            if not beat_price:
-                logger.error("[WINDOW] ABORT: Tidak bisa dapat harga sama sekali!")
-                return
-            logger.warning(f"[WINDOW] ESTIMASI beat_price=${beat_price:,.2f} (BUKAN harga resmi window start)")
+            logger.error(
+                "[WINDOW] ABORT: beat_price realtime Chainlink tidak tersedia. "
+                "Tidak pakai estimasi/cached fallback agar tidak meleset dari Polymarket."
+            )
+            return
 
         logger.info(f"[WINDOW] Beat Price   : ${beat_price:,.2f}")
 
